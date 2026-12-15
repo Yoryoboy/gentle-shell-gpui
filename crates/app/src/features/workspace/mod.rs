@@ -685,6 +685,11 @@ pub struct Workspace {
     /// Folders last opened or closed as workspaces (canonical), most recent
     /// first; saved with the workspaces.
     recent_folders: Vec<PathBuf>,
+    /// Each other machine's remembered folders (by its key), most recent
+    /// first; saved with the workspaces.
+    remote_folders: std::collections::BTreeMap<String, Vec<String>>,
+    /// Other machines' folder groups folded in the sidebar: (machine, folder).
+    folded_remote_folders: std::collections::HashSet<(String, String)>,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -902,6 +907,8 @@ impl Workspace {
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
+            remote_folders: saved.remote_folders,
+            folded_remote_folders: Default::default(),
             music,
             devices,
             focus: cx.focus_handle(),

@@ -488,10 +488,17 @@ impl Workspace {
                         match event {
                             ExplorerEvent::OpenAgent(folder) => {
                                 let folder = crate::features::explorer::remote_path(folder);
-                                if let Err(why) =
-                                    crate::features::remote::open_session(&fingerprint, &folder, cx)
-                                {
-                                    window.push_notification(Notification::warning(why), cx);
+                                match crate::features::remote::open_session(
+                                    &fingerprint,
+                                    &folder,
+                                    cx,
+                                ) {
+                                    Ok(()) => {
+                                        this.remember_remote_folder(&fingerprint, &folder, cx)
+                                    }
+                                    Err(why) => {
+                                        window.push_notification(Notification::warning(why), cx)
+                                    }
                                 }
                             }
                             ExplorerEvent::ShowInTab(picked) => {

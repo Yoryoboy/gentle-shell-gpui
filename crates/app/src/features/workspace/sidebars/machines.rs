@@ -37,7 +37,7 @@ type Listed = (
     SavedMachine,
     MachineState,
     usize,
-    Vec<(String, String, Option<SessionStatus>)>,
+    Vec<(String, String, Option<SessionStatus>, Option<String>)>,
     Vec<(PaneId, SharedString)>,
     bool,
     Vec<TerminalInfo>,
@@ -96,10 +96,23 @@ impl Workspace {
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    .filter(|info| {
+                        named || found(&info.title) || info.cwd.as_deref().is_some_and(found)
+                    })
+                    .map(|info| {
+                        (
+                            info.id.clone(),
+                            info.title.clone(),
+                            machine.status(info),
+                            info.cwd.clone(),
+                        )
+                    })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
+                let folder_found = self
+                    .remote_folders
+                    .get(fingerprint)
+                    .is_some_and(|folders| folders.iter().any(|folder| found(folder)));
                 let open = open_terminals
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
@@ -128,6 +141,7 @@ impl Workspace {
                     .cloned()
                     .collect();
                 (named
+                    || folder_found
                     || !sessions.is_empty()
                     || !matching_open.is_empty()
                     || !matching_detached.is_empty()
@@ -200,7 +214,26 @@ impl Workspace {
                 .border_l_1()
                 .border_color(ui::border().opacity(0.6))
                 .gap_px();
-            if sessions.is_empty() && !has_terminals && connection == MachineState::Connected {
+            let remembered = self
+                .remote_folders
+                .get(&saved.fingerprint)
+                .map_or(&[][..], Vec::as_slice);
+            let cwds: Vec<Option<&str>> = sessions
+                .iter()
+                .map(|(_, _, _, cwd)| cwd.as_deref())
+                .collect();
+            let (groups, loose) = machines::group_by_folder(remembered, &cwds, IGNORE_CASE);
+            // While searching, a folder lists when it or one of its sessions
+            // matches.
+            let groups: Vec<_> = groups
+                .into_iter()
+                .filter(|g| found(&saved.name) || found(&g.folder) || !g.sessions.is_empty())
+                .collect();
+            if groups.is_empty()
+                && sessions.is_empty()
+                && !has_terminals
+                && connection == MachineState::Connected
+            {
                 guide = guide.child(
                     Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),
@@ -209,15 +242,47 @@ impl Workspace {
                     .debug_selector(|| "machine-no-sessions".into()),
                 );
             }
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
+            let session_row = |this: &Self, n: usize, cx: &mut Context<Self>| {
+                let (id, title, status, _) = sessions[n].clone();
                 let at = SessionRef {
                     machine: saved.fingerprint.clone(),
                     machine_name: saved.name.clone(),
                     session: id,
                     title,
                 };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
+                this.remote_session_row(format!("{ix}-{n}"), at, status, None, cx)
+            };
+            let connected = connection == MachineState::Connected;
+            for (g, group) in groups.iter().enumerate() {
+                let folded = self
+                    .folded_remote_folders
+                    .contains(&(saved.fingerprint.clone(), group.folder.clone()))
+                    && query.is_empty();
+                guide = guide.child(self.remote_folder_row(
+                    format!("{ix}-{g}"),
+                    &saved.fingerprint,
+                    &group.folder,
+                    group.sessions.len(),
+                    folded,
+                    connected,
+                    cx,
+                ));
+                if !folded && !group.sessions.is_empty() {
+                    let mut rows = v_flex()
+                        .flex_none()
+                        .ml(rems(14. / 16.))
+                        .pl(rems(2. / 16.))
+                        .border_l_1()
+                        .border_color(ui::border().opacity(0.4))
+                        .gap_px();
+                    for &n in &group.sessions {
+                        rows = rows.child(session_row(self, n, cx));
+                    }
+                    guide = guide.child(rows);
+                }
+            }
+            for n in loose {
+                guide = guide.child(session_row(self, n, cx));
             }
             for (pane, title) in open {
                 guide = guide.child(
@@ -281,6 +346,163 @@ impl Workspace {
                 section.child(guide.children(self.bots_sidebar(&saved.fingerprint, bot_query, cx)));
         }
         Some(section)
+    }
+
+    /// A session was opened in `folder` on the machine whose key is
+    /// `machine`: the folder heads that machine's group in the sidebar.
+    pub(in super::super) fn remember_remote_folder(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        cx: &mut Context<Self>,
+    ) {
+        machines::remember_remote_folder(
+            self.remote_folders.entry(machine.to_owned()).or_default(),
+            folder,
+        );
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// One folder of another machine as a 26 px row: a click folds or
+    /// unfolds its sessions; its `+` starts a session there; its × forgets
+    /// it, once no session runs in it.
+    #[allow(clippy::too_many_arguments)]
+    fn remote_folder_row(
+        &self,
+        key: String,
+        machine: &str,
+        folder: &str,
+        sessions: usize,
+        folded: bool,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tip: SharedString = language::text(cx, "workspace.machines.folder_tip")
+            .replace("{}", folder)
+            .into();
+        let fold_key = (machine.to_owned(), folder.to_owned());
+        let (start_machine, start_folder) = (machine.to_owned(), folder.to_owned());
+        let (forget_machine, forget_folder) = (machine.to_owned(), folder.to_owned());
+        let new_tip = language::text(cx, "workspace.machines.folder_new_session");
+        let forget_tip = language::text(cx, "workspace.machines.folder_forget");
+        h_flex()
+            .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
+            .debug_selector(|| "remote-folder".into())
+            .flex_none()
+            .w_full()
+            .h(rems(ROW / 16.))
+            .pl(rems((INDENT - 14.) / 16.))
+            .pr_2()
+            .gap_1()
+            .rounded_md()
+            .group("sidebar-remote-folder")
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.folded_remote_folders.remove(&fold_key) {
+                    this.folded_remote_folders.insert(fold_key.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if folded {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+            .child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                    .text_color(ui::muted())
+                    .child(machines::folder_label(folder)),
+            )
+            .when(sessions > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
+                        .text_color(ui::faint())
+                        .child(sessions.to_string()),
+                )
+            })
+            .when(sessions == 0, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-forget-remote-folder-{key}"
+                        )))
+                        .debug_selector(|| "remote-folder-forget".into())
+                        .flex_none()
+                        .size(rems(18. / 16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .text_color(ui::faint())
+                        .invisible()
+                        .group_hover("sidebar-remote-folder", |s| s.visible())
+                        .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(forget_tip.clone()).build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(folders) = this.remote_folders.get_mut(&forget_machine) {
+                                machines::forget_remote_folder(folders, &forget_folder);
+                                if folders.is_empty() {
+                                    this.remote_folders.remove(&forget_machine);
+                                }
+                            }
+                            this.schedule_save(cx);
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::X).xsmall()),
+                )
+            })
+            .when(connected, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-new-remote-folder-session-{key}"
+                        )))
+                        .debug_selector(|| "remote-folder-new-session".into())
+                        .flex_none()
+                        .size(rems(18. / 16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .text_color(ui::faint())
+                        .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                        .tooltip(move |window, cx| Tooltip::new(new_tip.clone()).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            match remote::open_session(&start_machine, &start_folder, cx) {
+                                Ok(()) => {
+                                    this.remember_remote_folder(&start_machine, &start_folder, cx)
+                                }
+                                Err(why) => {
+                                    window.push_notification(Notification::warning(why), cx)
+                                }
+                            }
+                        }))
+                        .child(Icon::new(IconName::Plus).xsmall()),
+                )
+            })
     }
 
     /// This machine's sessions no tab holds, each with where it lists, in
@@ -2523,6 +2745,77 @@ pub(super) mod launcher_tests {
             })
         });
         assert_eq!(count(&mut cx), before + 1);
+    }
+
+    #[gpui_kit::test]
+    fn another_machines_sessions_list_under_their_folders_and_opening_one_remembers_it(
+        cx: &mut TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+
+        let (workspace, mut cx) = drawn_workspace(
+            cx,
+            Space::new("app".into(), std::env::temp_dir()),
+            1280.,
+            1.,
+        );
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "ssh://me@studio".into(),
+        };
+        let (desktop, _relay) = relay_pair();
+        cx.update(|_, cx| {
+            remote::load(None, None, false, cx);
+            let mut s1 = SessionInfo::named("s1", "danela agent");
+            s1.cwd = Some("/home/me/danela".into());
+            let mut s2 = SessionInfo::named("s2", "web agent");
+            s2.cwd = Some("/home/me/web".into());
+            remote::serve_machine(
+                studio.clone(),
+                desktop,
+                &serde_json::json!({}),
+                vec![s1, s2],
+                cx,
+            );
+        });
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(super::super::super::TabLayout::Vertical, cx)
+            })
+        });
+        // A folder row for each session's folder, under the machine.
+        redraw_until(&mut cx, |cx| cx.debug_bounds("remote-folder").is_some());
+        assert!(cx.debug_bounds("machine-no-sessions").is_none());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.remote_folders.is_empty());
+                ws.on_open_remote_session(
+                    &OpenSession(SessionRef {
+                        machine: studio.fingerprint.clone(),
+                        machine_name: studio.name.clone(),
+                        session: "s1".into(),
+                        title: "danela agent".into(),
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    ws.remote_folders
+                        .get(&studio.fingerprint)
+                        .map(Vec::as_slice),
+                    Some(&["/home/me/danela".to_string()][..]),
+                    "opening a session doesn't remember its folder"
+                );
+                assert_eq!(
+                    ws.snapshot(cx).remote_folders,
+                    ws.remote_folders,
+                    "the remembered folders aren't saved with the workspaces"
+                );
+            });
+        });
     }
 
     #[gpui_kit::test]

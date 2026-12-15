@@ -86,7 +86,33 @@ fn sample() -> SavedState {
         sidebar_compact: true,
         tabs_sidebar_hidden: true,
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
+        remote_folders: [(
+            "tailscale://omarchy:47471".to_string(),
+            vec!["/home/me/danela".to_string(), "/home/me/web".to_string()],
+        )]
+        .into(),
     }
+}
+
+/// Other machines' folders round-trip by machine, in order; a file from
+/// before them loads with none, and none stays out of the file.
+#[test]
+fn remote_folders_are_optional() {
+    let state = sample();
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["remote_folders"],
+        serde_json::json!({"tailscale://omarchy:47471": ["/home/me/danela", "/home/me/web"]})
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back.remote_folders, state.remote_folders);
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("remote_folders");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.remote_folders.is_empty());
+    assert_eq!(old.recent_folders, state.recent_folders);
+    let empty = serde_json::to_value(SavedState::default()).unwrap();
+    assert!(empty.get("remote_folders").is_none());
 }
 
 /// Recent folders round-trip in order; a file from before them loads with

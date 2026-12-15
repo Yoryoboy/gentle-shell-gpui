@@ -158,6 +158,108 @@ pub fn place_sessions(
         .collect()
 }
 
+/// How many folders the sidebar remembers for each other machine.
+pub const REMOTE_FOLDERS: usize = 12;
+
+/// A folder on another machine as it is remembered and compared: trimmed,
+/// without a trailing slash (the root stays `/`).
+fn folder_key(folder: &str) -> String {
+    let folder = folder.trim();
+    match folder.trim_end_matches('/') {
+        "" if folder.starts_with('/') => "/".into(),
+        trimmed => trimmed.into(),
+    }
+}
+
+/// A session was opened in `folder` on another machine: it heads that
+/// machine's remembered folders (`known`, most recent first), once.
+pub fn remember_remote_folder(known: &mut Vec<String>, folder: &str) {
+    let folder = folder_key(folder);
+    if folder.is_empty() {
+        return;
+    }
+    known.retain(|known| folder_key(known) != folder);
+    known.insert(0, folder);
+    known.truncate(REMOTE_FOLDERS);
+}
+
+/// `folder` is no longer remembered for its machine.
+pub fn forget_remote_folder(known: &mut Vec<String>, folder: &str) {
+    let folder = folder_key(folder);
+    known.retain(|known| folder_key(known) != folder);
+}
+
+/// One folder of another machine as its sidebar group lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderGroup {
+    pub folder: String,
+    /// The indices of the sessions running in it, in their order.
+    pub sessions: Vec<usize>,
+}
+
+/// Another machine's sessions by folder: the `remembered` folders first
+/// (most recent first, each listed even with no session), each holding the
+/// sessions whose folder (`cwds`, by index) it holds (the deepest, when
+/// they nest); then the folders only a session names, in their order. The
+/// sessions whose server didn't say where they run come back apart.
+pub fn group_by_folder(
+    remembered: &[String],
+    cwds: &[Option<&str>],
+    ignore_case: bool,
+) -> (Vec<FolderGroup>, Vec<usize>) {
+    let mut groups: Vec<FolderGroup> = Vec::new();
+    for folder in remembered {
+        let folder = folder_key(folder);
+        if !folder.is_empty() && !groups.iter().any(|g| g.folder == folder) {
+            groups.push(FolderGroup {
+                folder,
+                sessions: Vec::new(),
+            });
+        }
+    }
+    let known = groups.len();
+    let mut loose = Vec::new();
+    for (index, cwd) in cwds.iter().enumerate() {
+        let Some(cwd) = cwd.map(folder_key).filter(|cwd| !cwd.is_empty()) else {
+            loose.push(index);
+            continue;
+        };
+        let holding = groups[..known]
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| crate::paths::within(&cwd, &g.folder, ignore_case))
+            .rev()
+            .max_by_key(|(_, g)| g.folder.len())
+            .map(|(at, _)| at)
+            .or_else(|| {
+                groups[known..]
+                    .iter()
+                    .position(|g| {
+                        crate::paths::within(&cwd, &g.folder, ignore_case)
+                            && crate::paths::within(&g.folder, &cwd, ignore_case)
+                    })
+                    .map(|at| known + at)
+            });
+        match holding {
+            Some(at) => groups[at].sessions.push(index),
+            None => groups.push(FolderGroup {
+                folder: cwd,
+                sessions: vec![index],
+            }),
+        }
+    }
+    (groups, loose)
+}
+
+/// What a folder's sidebar row shows: its last name (`/` and `~` as they are).
+pub fn folder_label(folder: &str) -> String {
+    let folder = folder_key(folder);
+    match folder.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.into(),
+        _ => folder,
+    }
+}
+
 /// Whether a machine's row offers Make host: making it the machine that
 /// keeps the machine list every computer shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -695,6 +797,64 @@ mod tests {
             port: 47470,
             fingerprint: fingerprint.into(),
         }
+    }
+
+    #[test]
+    fn a_remembered_folder_heads_the_list_once() {
+        let mut known = vec!["/home/me/a".to_string(), "/home/me/b".to_string()];
+        remember_remote_folder(&mut known, " /home/me/b/ ");
+        assert_eq!(known, ["/home/me/b", "/home/me/a"]);
+        remember_remote_folder(&mut known, "  ");
+        assert_eq!(known, ["/home/me/b", "/home/me/a"]);
+        for n in 0..REMOTE_FOLDERS + 3 {
+            remember_remote_folder(&mut known, &format!("/f/{n}"));
+        }
+        assert_eq!(known.len(), REMOTE_FOLDERS);
+        assert_eq!(known[0], format!("/f/{}", REMOTE_FOLDERS + 2));
+        // The root stays the root.
+        remember_remote_folder(&mut known, "/");
+        assert_eq!(known[0], "/");
+        forget_remote_folder(&mut known, "/f/14/");
+        assert!(!known.contains(&"/f/14".to_string()));
+        assert_eq!(known.len(), REMOTE_FOLDERS - 1);
+    }
+
+    #[test]
+    fn a_machines_sessions_group_under_their_folders() {
+        let remembered = ["/home/me/danela".to_string(), "/home/me/empty".to_string()];
+        let cwds = [
+            Some("/home/me/web"),
+            Some("/home/me/danela/src"),
+            None,
+            Some("/home/me/danela"),
+            Some("/home/me/web/"),
+        ];
+        let (groups, loose) = group_by_folder(&remembered, &cwds, false);
+        assert_eq!(
+            groups,
+            [
+                // Remembered first, most recent first, holding the sessions
+                // inside them; one with no session still lists.
+                FolderGroup {
+                    folder: "/home/me/danela".into(),
+                    sessions: vec![1, 3]
+                },
+                FolderGroup {
+                    folder: "/home/me/empty".into(),
+                    sessions: vec![]
+                },
+                // Then the folders only a session names, in their order.
+                FolderGroup {
+                    folder: "/home/me/web".into(),
+                    sessions: vec![0, 4]
+                },
+            ]
+        );
+        // A session whose server doesn't say where it runs lists apart.
+        assert_eq!(loose, [2]);
+        assert_eq!(folder_label("/home/me/danela/"), "danela");
+        assert_eq!(folder_label("/"), "/");
+        assert_eq!(folder_label("~"), "~");
     }
 
     #[test]

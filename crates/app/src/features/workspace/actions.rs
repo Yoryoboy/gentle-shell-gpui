@@ -94,6 +94,24 @@ impl Workspace {
             return;
         }
         let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        if !here {
+            // Its folder heads that machine's group in the sidebar.
+            let folder = crate::features::remote::get(cx).and_then(|remote| {
+                let machine = remote
+                    .machines()
+                    .iter()
+                    .find(|m| m.saved.fingerprint == at.machine)?;
+                machine
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == at.session)?
+                    .cwd
+                    .clone()
+            });
+            if let Some(folder) = folder {
+                self.remember_remote_folder(&at.machine, &folder, cx);
+            }
+        }
         let listed_cwd = here
             .then(|| {
                 let remote = crate::features::remote::get(cx)?;

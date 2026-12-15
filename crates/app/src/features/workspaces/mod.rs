@@ -4,6 +4,7 @@
 //!
 //! This module holds the serialized model; `store` reads and writes the file.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -321,6 +322,10 @@ pub struct SavedState {
     /// recent first: the explorer's and the palette's recent folders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_folders: Vec<PathBuf>,
+    /// Each other machine's folders sessions were last opened in (by the
+    /// machine's key), most recent first: its sidebar group's folders.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote_folders: BTreeMap<String, Vec<String>>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -349,6 +354,8 @@ struct SavedStateOnDisk {
     presentation: Option<LayoutProfiles>,
     #[serde(default)]
     recent_folders: Vec<PathBuf>,
+    #[serde(default)]
+    remote_folders: BTreeMap<String, Vec<String>>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -368,6 +375,7 @@ impl From<SavedStateOnDisk> for SavedState {
             tabs_sidebar_hidden: state.tabs_sidebar_hidden,
             presentation: state.presentation,
             recent_folders: state.recent_folders,
+            remote_folders: state.remote_folders,
         }
     }
 }
@@ -395,6 +403,7 @@ impl Default for SavedState {
             tabs_sidebar_hidden: false,
             presentation: None,
             recent_folders: Vec::new(),
+            remote_folders: BTreeMap::new(),
         }
     }
 }
