@@ -820,6 +820,50 @@ mod tests {
     }
 
     #[test]
+    fn a_root_or_deeper_remembered_folder_holds_sessions_by_whole_names() {
+        let f = |folder: &str, sessions: Vec<usize>| FolderGroup {
+            folder: folder.into(),
+            sessions,
+        };
+        let rem = [
+            "/".to_string(),
+            "/home/me/dan/".to_string(),
+            "/home/me".to_string(),
+        ];
+        let cwds = [
+            Some("/home/me/danela"),
+            Some("/home/me/dan/x"),
+            Some("/etc"),
+            Some("/"),
+            Some("  "),
+            Some(""),
+        ];
+        let (groups, loose) = group_by_folder(&rem, &cwds, false);
+        assert_eq!(
+            groups,
+            [
+                f("/", vec![2, 3]),
+                f("/home/me/dan", vec![1]),
+                f("/home/me", vec![0])
+            ]
+        );
+        assert_eq!(loose, [4, 5]);
+        let (groups, _) = group_by_folder(
+            &["/a".into(), "/a/".into()],
+            &[Some("/A/b"), Some("/x/"), Some("/x")],
+            true,
+        );
+        assert_eq!(groups, [f("/a", vec![0]), f("/x", vec![1, 2])]);
+        let mut known = vec!["/a/".to_string()];
+        remember_remote_folder(&mut known, "/a");
+        assert_eq!(known, ["/a"]);
+        forget_remote_folder(&mut known, "/nope");
+        forget_remote_folder(&mut known, "/a//");
+        assert!(known.is_empty());
+        assert_eq!(folder_label("//"), "/");
+    }
+
+    #[test]
     fn a_machines_sessions_group_under_their_folders() {
         let remembered = ["/home/me/danela".to_string(), "/home/me/empty".to_string()];
         let cwds = [

@@ -94,6 +94,15 @@ fn sample() -> SavedState {
     }
 }
 
+/// A file with fields from a newer build still loads.
+#[test]
+fn a_file_with_fields_from_a_newer_build_still_loads() {
+    let mut json = serde_json::to_value(sample()).unwrap();
+    json["future_field"] = serde_json::json!({"x": 1});
+    let state: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(state.remote_folders, sample().remote_folders);
+}
+
 /// Other machines' folders round-trip by machine, in order; a file from
 /// before them loads with none, and none stays out of the file.
 #[test]
